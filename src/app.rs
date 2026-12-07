@@ -15,6 +15,8 @@ use crate::splitter::{self, Region, Settings, Source};
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "tif", "tiff", "bmp", "webp"];
 const THUMB_SIZE: u32 = 320;
 const PREVIEW_SIZE: u32 = 2048;
+/// How long (seconds) the photo outlines flash after a detection finishes.
+const FLASH_SECONDS: f64 = 1.2;
 
 /// Default output folder for a scan: a `<scan name>-split` folder next to it.
 pub fn default_output_dir(input: &Path) -> PathBuf {
@@ -75,6 +77,9 @@ pub struct PhotoSplitterApp {
     busy_message: String,
     status: String,
     status_is_error: bool,
+    /// Time (egui clock) when the latest detection result arrived; used to
+    /// briefly flash the outlines so a re-detection is noticeable.
+    flash_start: Option<f64>,
 }
 
 impl PhotoSplitterApp {
@@ -92,6 +97,7 @@ impl PhotoSplitterApp {
             busy_message: String::new(),
             status: "Choose a scanned image to get started (or drop one onto this window).".into(),
             status_is_error: false,
+            flash_start: None,
         };
         if let Some(path) = initial_scan {
             app.open_scan(&cc.egui_ctx, path);
@@ -199,7 +205,18 @@ impl PhotoSplitterApp {
         });
     }
 
-    fn apply_detection(&mut self, ctx: &egui::Context, result: DetectionResult) {
+    fn apply_detection(&mut self, ctx: &egui::Context, result: DetectionResult, redetect: bool) {
+        // Remember the previous result so a re-detection can report what changed.
+        let previous_sizes: Vec<(u32, u32)> = self
+            .photos
+            .iter()
+            .map(|p| (p.image.width(), p.image.height()))
+            .collect();
+        let had_adjustments = self
+            .photos
+            .iter()
+            .any(|p| p.quarter_turns != 0 || !p.include);
+
         self.photos = result
             .photos
             .into_iter()
@@ -221,7 +238,36 @@ impl PhotoSplitterApp {
             })
             .collect();
         self.detected_with = Some(result.settings);
+        self.flash_start = Some(ctx.input(|i| i.time));
         let n = self.photos.len();
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+
+        if redetect {
+            let sizes: Vec<(u32, u32)> = self
+                .photos
+                .iter()
+                .map(|p| (p.image.width(), p.image.height()))
+                .collect();
+            let prev = previous_sizes.len();
+            let outcome = if n != prev {
+                format!("found {n} photo{} (was {prev})", plural(n))
+            } else if sizes != previous_sizes {
+                format!("found {n} photo{}, crops updated", plural(n))
+            } else {
+                format!("found {n} photo{}, no change", plural(n))
+            };
+            let reset_note = if had_adjustments {
+                " Rotations and skipped photos were reset."
+            } else {
+                ""
+            };
+            self.set_status(
+                format!("Re-detected with new settings: {outcome}.{reset_note}"),
+                n == 0,
+            );
+            return;
+        }
+
         if n == 0 {
             self.set_status(
                 "No photos found. Try lowering the background tolerance or the minimum size.",
@@ -252,9 +298,9 @@ impl PhotoSplitterApp {
                 self.scan_texture = Some(ctx.load_texture("scan", preview, TextureOptions::LINEAR));
                 self.source = Some(source);
                 self.input = Some(path);
-                self.apply_detection(ctx, detection);
+                self.apply_detection(ctx, detection, false);
             }
-            JobResult::Detected(detection) => self.apply_detection(ctx, detection),
+            JobResult::Detected(detection) => self.apply_detection(ctx, detection, true),
             JobResult::Saved(Ok((n, dir))) => self.set_status(
                 format!(
                     "Saved {n} photo{} to {}",
@@ -547,6 +593,17 @@ impl PhotoSplitterApp {
         let to_screen =
             |(x, y): (f64, f64)| Pos2::new(rect.min.x + x as f32 * sx, rect.min.y + y as f32 * sy);
 
+        // Fade a highlight over the photos right after a detection finishes.
+        let flash = self.flash_start.map_or(0.0, |start| {
+            let elapsed = ui.ctx().input(|i| i.time) - start;
+            (1.0 - elapsed / FLASH_SECONDS).clamp(0.0, 1.0) as f32
+        });
+        if flash > 0.0 {
+            ui.ctx().request_repaint();
+        } else {
+            self.flash_start = None;
+        }
+
         let mut number = 0;
         for photo in &self.photos {
             let color = if photo.include {
@@ -556,7 +613,14 @@ impl PhotoSplitterApp {
                 Color32::from_gray(140)
             };
             let pts: Vec<Pos2> = photo.region.corners().into_iter().map(to_screen).collect();
-            painter.add(Shape::closed_line(pts, Stroke::new(2.5, color)));
+            if flash > 0.0 {
+                let fill = Color32::from_rgba_unmultiplied(255, 220, 60, (flash * 140.0) as u8);
+                painter.add(Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
+            }
+            painter.add(Shape::closed_line(
+                pts,
+                Stroke::new(2.5 + 3.0 * flash, color),
+            ));
             let center = to_screen(photo.region.center);
             let label = if photo.include {
                 number.to_string()

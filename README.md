@@ -34,7 +34,10 @@ formats are saved as PNG). 16-bit scans stay 16-bit when saved as PNG or TIFF.
 
 ### Detection settings
 
-If a photo is missed or the crop isn't right, open **Detection settings**:
+If a photo is missed or the crop isn't right, open **Detection settings**. Photos are
+re-detected as soon as you release a slider: the outlines on the scan flash, and the
+status bar says what changed (more or fewer photos, updated crops, or no change).
+Re-detecting resets any rotations and skipped photos.
 
 | Setting | What it does |
 |---|---|
