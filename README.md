@@ -11,6 +11,11 @@ Each photo is automatically **found**, **straightened** (deskewed) and
 cargo run --release
 ```
 
+The app has two tabs: **Single Scan** for one scan at a time, with full control over
+each photo, and **Batch** for a whole folder of scans.
+
+### Single Scan
+
 1. Click **Choose scan…** (or drag an image onto the window) and pick the full-bed scan.
 2. The detected photos are outlined and numbered on the scan preview, and listed on
    the right.
@@ -21,6 +26,35 @@ cargo run --release
    click **Choose folder…** to pick another one.
 5. Click **Save**. Photos are written as `<scan name>-split1.jpg`,
    `<scan name>-split2.jpg`, … in reading order (top to bottom, left to right).
+
+### Batch
+
+1. Click **Choose folder…** (or drag a folder onto the window) and pick a folder of
+   scans. Scans directly in that folder are used; subfolders are not searched.
+2. **Output folder** defaults to a `splits` folder inside it. Photos get the same
+   names as in Single Scan: `<scan name>-split1.jpg`, `<scan name>-split2.jpg`, …
+3. A **preview** of every scan is made automatically, without saving anything. Each
+   scan shows as a card with the photos found outlined and numbered (hover over a card
+   for a larger view), and the files it will produce. A summary line totals the photos
+   that will be saved and the scans that need checking. Problems are flagged on the
+   cards:
+   - no photos found, or a file that can't be read,
+   - two scans with the same name (e.g. `page1.jpg` and `page1.jpeg`), whose photos
+     would overwrite each other,
+   - existing files in the output folder that will be replaced.
+4. Untick scans to leave them out. To adjust a scan by hand (rotate, split or skip
+   photos), click **Open in Single Scan**: it opens in the other tab, saving to the
+   same output folder.
+5. Click **▶ Split N scans** to process them all. A progress bar shows how far it
+   has got, and **Cancel** stops after the current scan.
+
+Detection settings are shared by both tabs. In the Batch tab, changing them doesn't
+redo the preview automatically; click **Refresh preview** to see their effect.
+
+Batch splitting can't know which photos are sideways, so check the results; scans
+that need rotating can be redone in Single Scan.
+
+### Output format
 
 The output format matches the input (JPEG at quality 95, PNG, TIFF or BMP; other
 formats are saved as PNG). 16-bit scans stay 16-bit when saved as PNG or TIFF.
@@ -65,7 +99,9 @@ Re-detecting resets any rotations and skipped photos.
 
 ```bash
 photosplitter scan.jpg                            # open the GUI with the scan loaded
-photosplitter --batch scan.jpg [output-folder]    # split without the GUI
+photosplitter scans/                              # open the GUI on the Batch tab
+photosplitter --batch scan.jpg [output-folder]    # split one scan without the GUI
+photosplitter --batch scans/ [output-folder]      # split a folder (default: scans/splits)
 photosplitter --batch --tolerance 20 --edge-crop 1 scan.jpg
 ```
 

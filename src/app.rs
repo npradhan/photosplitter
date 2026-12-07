@@ -10,9 +10,15 @@ use eframe::egui::{
 };
 use image::DynamicImage;
 
+use crate::batch::IMAGE_EXTENSIONS;
+use crate::batch_tab::{BatchAction, BatchTab};
 use crate::splitter::{self, Region, SearchContext, Settings, Source};
 
-const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "tif", "tiff", "bmp", "webp"];
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    SingleScan,
+    Batch,
+}
 const THUMB_SIZE: u32 = 320;
 const PREVIEW_SIZE: u32 = 2048;
 /// How long (seconds) the photo outlines flash after a detection finishes.
@@ -74,6 +80,8 @@ struct DetectionResult {
 }
 
 pub struct PhotoSplitterApp {
+    tab: Tab,
+    batch: BatchTab,
     input: Option<PathBuf>,
     output_dir: Option<PathBuf>,
     output_dir_chosen_by_user: bool,
@@ -99,8 +107,10 @@ pub struct PhotoSplitterApp {
 }
 
 impl PhotoSplitterApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial_scan: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
         let mut app = Self {
+            tab: Tab::SingleScan,
+            batch: BatchTab::default(),
             input: None,
             output_dir: None,
             output_dir_chosen_by_user: false,
@@ -117,8 +127,13 @@ impl PhotoSplitterApp {
             status_is_error: false,
             flash_start: None,
         };
-        if let Some(path) = initial_scan {
-            app.open_scan(&cc.egui_ctx, path);
+        if let Some(path) = initial_path {
+            if path.is_dir() {
+                app.tab = Tab::Batch;
+                app.batch.set_folder(&cc.egui_ctx, path, &app.settings);
+            } else {
+                app.open_scan(&cc.egui_ctx, path);
+            }
         }
         app
     }
@@ -475,65 +490,9 @@ impl PhotoSplitterApp {
             });
 
         ui.add_space(4.0);
-        egui::CollapsingHeader::new("Detection settings")
-            .default_open(false)
-            .show(ui, |ui| {
-                let mut commit = false;
-                ui.horizontal_wrapped(|ui| {
-                    let r = ui
-                        .add(
-                            egui::Slider::new(&mut self.settings.tolerance, 5.0..=80.0)
-                                .text("Background tolerance"),
-                        )
-                        .on_hover_text(
-                            "How different from the white scanner background a pixel must be \
-                             to count as part of a photo. Lower it if light-coloured photos \
-                             are missed; raise it if background noise is picked up.",
-                        );
-                    commit |= slider_committed(&r);
-                    ui.add_space(12.0);
-                    let r = ui
-                        .add(
-                            egui::Slider::new(&mut self.settings.min_area_percent, 0.05..=10.0)
-                                .logarithmic(true)
-                                .suffix("%")
-                                .text("Minimum photo size"),
-                        )
-                        .on_hover_text("Ignore anything smaller than this share of the scan.");
-                    commit |= slider_committed(&r);
-                    ui.add_space(12.0);
-                    let r = ui
-                        .add(
-                            egui::Slider::new(&mut self.settings.edge_trim_percent, 0.0..=5.0)
-                                .suffix("%")
-                                .text("Extra edge crop"),
-                        )
-                        .on_hover_text(
-                            "Shave this much off every edge of each photo to remove edge \
-                             shadows or ragged borders.",
-                        );
-                    commit |= slider_committed(&r);
-                    ui.add_space(12.0);
-                    commit |= ui
-                        .checkbox(
-                            &mut self.settings.auto_split,
-                            "Split photos lying close together",
-                        )
-                        .on_hover_text(
-                            "Take a closer look at every photo found and split it if it is \
-                             really several photos with only a thin gap between them.",
-                        )
-                        .changed();
-                    ui.add_space(12.0);
-                    if ui.button("Reset").clicked() {
-                        self.settings = Settings::default();
-                        commit = true;
-                    }
-                });
-                if commit && self.detected_with != Some(self.settings) {
-                    self.redetect(&ctx);
-                }
-            });
+        if settings_editor(ui, &mut self.settings) && self.detected_with != Some(self.settings) {
+            self.redetect(&ctx);
+        }
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -740,7 +699,7 @@ impl PhotoSplitterApp {
         for photo in &self.photos {
             let color = if photo.include {
                 number += 1;
-                Color32::from_rgb(230, 40, 60)
+                OUTLINE_COLOR
             } else {
                 Color32::from_gray(140)
             };
@@ -759,11 +718,7 @@ impl PhotoSplitterApp {
             } else {
                 "–".into()
             };
-            let font = FontId::proportional(22.0);
-            let galley = painter.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE);
-            let bg = Rect::from_center_size(center, galley.size() + Vec2::splat(12.0));
-            painter.rect_filled(bg, 6.0, color);
-            painter.text(center, Align2::CENTER_CENTER, label, font, Color32::WHITE);
+            draw_badge(&painter, center, label, color, 22.0);
         }
     }
 }
@@ -772,8 +727,9 @@ impl eframe::App for PhotoSplitterApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_job(&ctx);
+        self.batch.poll(&ctx);
 
-        // Drag-and-drop a scan onto the window.
+        // Drag-and-drop: a folder goes to the Batch tab, a file to Single Scan.
         let dropped: Option<PathBuf> = ctx.input(|i| {
             i.raw.dropped_files.iter().find_map(|f| {
                 let p = f.path();
@@ -781,9 +737,55 @@ impl eframe::App for PhotoSplitterApp {
             })
         });
         if let Some(path) = dropped {
-            self.open_scan(&ctx, path);
+            if path.is_dir() {
+                self.tab = Tab::Batch;
+                self.batch.set_folder(&ctx, path, &self.settings);
+            } else {
+                self.tab = Tab::SingleScan;
+                self.open_scan(&ctx, path);
+            }
         }
 
+        egui::Panel::top("tabs").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let previous = self.tab;
+                for (tab, label) in [(Tab::SingleScan, "Single Scan"), (Tab::Batch, "Batch")] {
+                    ui.selectable_value(
+                        &mut self.tab,
+                        tab,
+                        egui::RichText::new(label).size(16.0).strong(),
+                    );
+                }
+                if self.batch.busy() && self.tab != Tab::Batch {
+                    ui.add_space(12.0);
+                    ui.spinner();
+                    ui.weak("Batch running…");
+                }
+                // Settings are shared: catch up with changes made in the other tab.
+                if previous != self.tab
+                    && self.tab == Tab::SingleScan
+                    && self.detected_with.is_some_and(|d| d != self.settings)
+                {
+                    self.redetect(&ctx);
+                }
+            });
+            ui.add_space(2.0);
+        });
+
+        match self.tab {
+            Tab::SingleScan => self.single_scan_ui(ui),
+            Tab::Batch => {
+                if let Some(action) = self.batch.ui(ui, &mut self.settings) {
+                    self.handle_batch_action(&ctx, action);
+                }
+            }
+        }
+    }
+}
+
+impl PhotoSplitterApp {
+    fn single_scan_ui(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.add_space(3.0);
@@ -800,6 +802,106 @@ impl eframe::App for PhotoSplitterApp {
             });
         egui::CentralPanel::default().show(ui, |ui| self.scan_view(ui));
     }
+
+    fn handle_batch_action(&mut self, ctx: &egui::Context, action: BatchAction) {
+        match action {
+            BatchAction::OpenInSingleScan { scan, output_dir } => {
+                if self.busy() {
+                    self.set_status("Please wait for the current operation to finish.", true);
+                    self.tab = Tab::SingleScan;
+                    return;
+                }
+                // Save to the batch's output folder so fixed-up photos end up
+                // alongside the rest, with the same names.
+                self.output_dir = Some(output_dir);
+                self.output_dir_chosen_by_user = true;
+                self.tab = Tab::SingleScan;
+                self.open_scan(ctx, scan);
+            }
+        }
+    }
+}
+
+/// The "Detection settings" section, shared by both tabs. Returns true when a
+/// change has been committed (a slider released, a box ticked, Reset clicked).
+pub(crate) fn settings_editor(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
+    egui::CollapsingHeader::new("Detection settings")
+        .default_open(false)
+        .show(ui, |ui| {
+            let mut commit = false;
+            ui.horizontal_wrapped(|ui| {
+                let r = ui
+                    .add(
+                        egui::Slider::new(&mut settings.tolerance, 5.0..=80.0)
+                            .text("Background tolerance"),
+                    )
+                    .on_hover_text(
+                        "How different from the white scanner background a pixel must be \
+                             to count as part of a photo. Lower it if light-coloured photos \
+                             are missed; raise it if background noise is picked up.",
+                    );
+                commit |= slider_committed(&r);
+                ui.add_space(12.0);
+                let r = ui
+                    .add(
+                        egui::Slider::new(&mut settings.min_area_percent, 0.05..=10.0)
+                            .logarithmic(true)
+                            .suffix("%")
+                            .text("Minimum photo size"),
+                    )
+                    .on_hover_text("Ignore anything smaller than this share of the scan.");
+                commit |= slider_committed(&r);
+                ui.add_space(12.0);
+                let r = ui
+                    .add(
+                        egui::Slider::new(&mut settings.edge_trim_percent, 0.0..=5.0)
+                            .suffix("%")
+                            .text("Extra edge crop"),
+                    )
+                    .on_hover_text(
+                        "Shave this much off every edge of each photo to remove edge \
+                             shadows or ragged borders.",
+                    );
+                commit |= slider_committed(&r);
+                ui.add_space(12.0);
+                commit |= ui
+                    .checkbox(
+                        &mut settings.auto_split,
+                        "Split photos lying close together",
+                    )
+                    .on_hover_text(
+                        "Take a closer look at every photo found and split it if it is \
+                             really several photos with only a thin gap between them.",
+                    )
+                    .changed();
+                ui.add_space(12.0);
+                if ui.button("Reset").clicked() {
+                    *settings = Settings::default();
+                    commit = true;
+                }
+            });
+            commit
+        })
+        .body_returned
+        .unwrap_or(false)
+}
+
+/// Colour of the outlines drawn around detected photos.
+pub(crate) const OUTLINE_COLOR: Color32 = Color32::from_rgb(230, 40, 60);
+
+/// A photo's number in a filled rounded box centred on `center`.
+pub(crate) fn draw_badge(
+    painter: &egui::Painter,
+    center: Pos2,
+    label: String,
+    color: Color32,
+    font_size: f32,
+) {
+    let font = FontId::proportional(font_size);
+    let galley = painter.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE);
+    let bg = Rect::from_center_size(center, galley.size() + Vec2::splat(font_size * 0.55));
+    painter.rect_filled(bg, font_size * 0.27, color);
+    painter.text(center, Align2::CENTER_CENTER, label, font, Color32::WHITE);
 }
 
 fn slider_committed(r: &egui::Response) -> bool {
@@ -846,12 +948,12 @@ fn make_photo(ctx: &egui::Context, (region, image, thumb): FoundPhoto) -> Photo 
     }
 }
 
-fn to_color_image(img: &DynamicImage) -> ColorImage {
+pub(crate) fn to_color_image(img: &DynamicImage) -> ColorImage {
     let rgba = img.to_rgba8();
     ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], &rgba)
 }
 
-fn file_name(path: &Path) -> String {
+pub(crate) fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default()

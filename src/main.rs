@@ -2,6 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod batch;
+mod batch_tab;
 mod splitter;
 
 use std::path::PathBuf;
@@ -65,6 +67,9 @@ fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err("Expected a scan image and optionally an output folder.".into());
     }
     let input = PathBuf::from(&positional[0]);
+    if input.is_dir() {
+        return run_cli_folder(&input, positional.get(1).map(PathBuf::from), &settings);
+    }
     let output_dir = positional
         .get(1)
         .map(PathBuf::from)
@@ -91,15 +96,67 @@ fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Headless batch: split every scan in `folder`.
+fn run_cli_folder(
+    folder: &std::path::Path,
+    output_dir: Option<PathBuf>,
+    settings: &splitter::Settings,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let output_dir = output_dir.unwrap_or_else(|| batch::default_output_dir(folder));
+    let list = batch::list_scans(folder)?;
+    if list.scans.is_empty() {
+        return Err(format!("No scans found in {}", folder.display()).into());
+    }
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let (mut photos, mut failures) = (0, 0);
+    batch::for_each_scan(&list.scans, &cancel, |i, source| {
+        let scan = &list.scans[i];
+        let result = source
+            .and_then(|source| batch::process_scan(&source, scan, settings, 64, Some(&output_dir)));
+        match result {
+            Ok(report) if report.saved.is_empty() => {
+                failures += 1;
+                eprintln!("{}: no photos found", scan.display());
+            }
+            Ok(report) => {
+                photos += report.saved.len();
+                let n = report.saved.len();
+                println!(
+                    "{}: {n} photo{}",
+                    scan.display(),
+                    if n == 1 { "" } else { "s" }
+                );
+            }
+            Err(e) => {
+                failures += 1;
+                eprintln!("{}: {e}", scan.display());
+            }
+        }
+    });
+    println!(
+        "Saved {photos} photos from {} scans to {}",
+        list.scans.len() - failures,
+        output_dir.display()
+    );
+    if failures > 0 {
+        return Err(format!("{failures} scan(s) had problems").into());
+    }
+    Ok(())
+}
+
 fn print_usage() {
     let d = splitter::Settings::default();
     println!(
         "Usage:\n  \
-           photosplitter [SCAN_IMAGE]\n      \
-               Open the graphical interface (optionally with a scan loaded).\n  \
+           photosplitter [SCAN_IMAGE | FOLDER]\n      \
+               Open the graphical interface (optionally with a scan, or a folder\n      \
+               of scans in the Batch tab, loaded).\n  \
            photosplitter --batch [OPTIONS] SCAN_IMAGE [OUTPUT_FOLDER]\n      \
                Split a scan without the GUI. The output folder defaults to a\n      \
-               '<scan name>-split' folder next to the scan.\n\n\
+               '<scan name>-split' folder next to the scan.\n  \
+           photosplitter --batch [OPTIONS] FOLDER [OUTPUT_FOLDER]\n      \
+               Split every scan in a folder without the GUI. The output folder\n      \
+               defaults to a 'splits' folder inside it.\n\n\
          Options:\n  \
            --tolerance N   background colour tolerance, 0-255 (default {})\n  \
            --min-size N    minimum photo size, % of the scan area (default {})\n  \
