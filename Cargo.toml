@@ -10,6 +10,7 @@ image = "0.25.10"
 num-traits = "0.2.19"
 rayon = "1.12.0"
 rfd = "0.18.0"
+rustface = "0.1.7"
 
 # Image processing is very slow without optimisation; keep debug builds usable.
 [profile.dev]

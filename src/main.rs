@@ -4,6 +4,7 @@
 mod app;
 mod batch;
 mod batch_tab;
+mod orientation;
 mod splitter;
 
 use std::path::PathBuf;

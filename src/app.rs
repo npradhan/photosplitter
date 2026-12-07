@@ -12,6 +12,7 @@ use image::DynamicImage;
 
 use crate::batch::IMAGE_EXTENSIONS;
 use crate::batch_tab::{BatchAction, BatchTab};
+use crate::orientation::{self, Verdict};
 use crate::splitter::{self, Region, SearchContext, Settings, Source};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -38,17 +39,49 @@ pub fn default_output_dir(input: &Path) -> PathBuf {
 
 /// One photo found on the scan, ready to be saved.
 struct Photo {
+    /// Identifies the photo while background work on it is in progress.
+    id: u64,
     region: Region,
     /// Straightened, cropped full-resolution image.
     image: Arc<DynamicImage>,
     /// Small copy (unrotated) used to rebuild the thumbnail texture.
     thumb: DynamicImage,
     texture: TextureHandle,
-    /// Extra clockwise rotation in quarter turns, chosen by the user.
+    /// Extra clockwise rotation in quarter turns (automatic or by the user).
     quarter_turns: u8,
+    /// The user rotated this photo by hand, so auto-rotation leaves it alone.
+    turned_by_user: bool,
+    orientation: OrientationCheck,
     include: bool,
     /// Highlight this photo in the next outline flash (newly found photos).
     flash: bool,
+}
+
+impl Photo {
+    fn set_quarter_turns(&mut self, ctx: &egui::Context, quarter_turns: u8) {
+        if self.quarter_turns == quarter_turns % 4 {
+            return;
+        }
+        self.quarter_turns = quarter_turns % 4;
+        let rotated = splitter::rotate_quarter_turns(&self.thumb, self.quarter_turns);
+        self.texture = ctx.load_texture("photo", to_color_image(&rotated), TextureOptions::LINEAR);
+    }
+
+    /// The rotation auto-rotation would choose for this photo.
+    fn automatic_turns(&self) -> u8 {
+        match self.orientation {
+            OrientationCheck::Done(Verdict::Rotate(t)) => t,
+            _ => 0,
+        }
+    }
+}
+
+/// Progress of the check for sideways/upside-down photos.
+#[derive(Clone, Copy, PartialEq)]
+enum OrientationCheck {
+    NotChecked,
+    Checking,
+    Done(Verdict),
 }
 
 /// Messages sent back from background work.
@@ -65,6 +98,8 @@ enum JobResult {
         index: usize,
         parts: Option<Vec<FoundPhoto>>,
     },
+    /// Orientation verdicts, by photo id.
+    Oriented(Vec<(u64, Verdict)>),
     Saved(Result<(usize, PathBuf), String>),
     Failed(String),
 }
@@ -104,6 +139,9 @@ pub struct PhotoSplitterApp {
     /// Time (egui clock) when the latest detection result arrived; used to
     /// briefly flash the outlines so a re-detection is noticeable.
     flash_start: Option<f64>,
+    /// Turn sideways/upside-down photos the right way up automatically.
+    auto_rotate: bool,
+    next_photo_id: u64,
 }
 
 impl PhotoSplitterApp {
@@ -126,6 +164,8 @@ impl PhotoSplitterApp {
             status: "Choose a scanned image to get started (or drop one onto this window).".into(),
             status_is_error: false,
             flash_start: None,
+            auto_rotate: true,
+            next_photo_id: 0,
         };
         if let Some(path) = initial_path {
             if path.is_dir() {
@@ -208,6 +248,104 @@ impl PhotoSplitterApp {
         });
     }
 
+    fn make_photo(&mut self, ctx: &egui::Context, (region, image, thumb): FoundPhoto) -> Photo {
+        let texture = ctx.load_texture("photo", to_color_image(&thumb), TextureOptions::LINEAR);
+        self.next_photo_id += 1;
+        Photo {
+            id: self.next_photo_id,
+            region,
+            image: Arc::new(image),
+            thumb,
+            texture,
+            quarter_turns: 0,
+            turned_by_user: false,
+            orientation: OrientationCheck::NotChecked,
+            include: true,
+            flash: true,
+        }
+    }
+
+    /// Check the orientation of every photo not checked yet (in the
+    /// background), if auto-rotation is on.
+    fn check_orientation(&mut self, ctx: &egui::Context) {
+        if !self.auto_rotate || self.busy() {
+            return;
+        }
+        let todo: Vec<(u64, Arc<DynamicImage>)> = self
+            .photos
+            .iter_mut()
+            .filter(|p| p.orientation == OrientationCheck::NotChecked)
+            .map(|p| {
+                p.orientation = OrientationCheck::Checking;
+                (p.id, p.image.clone())
+            })
+            .collect();
+        if todo.is_empty() {
+            return;
+        }
+        self.start_job(
+            ctx,
+            "Checking which photos are sideways or upside down…",
+            move || {
+                use rayon::prelude::*;
+                JobResult::Oriented(
+                    todo.into_par_iter()
+                        .map(|(id, image)| (id, orientation::detect(&image)))
+                        .collect(),
+                )
+            },
+        );
+    }
+
+    fn apply_orientation(&mut self, ctx: &egui::Context, verdicts: Vec<(u64, Verdict)>) {
+        let (mut turned, mut unknown) = (0, 0);
+        for (id, verdict) in verdicts {
+            let Some(photo) = self.photos.iter_mut().find(|p| p.id == id) else {
+                continue;
+            };
+            photo.orientation = OrientationCheck::Done(verdict);
+            match verdict {
+                Verdict::Rotate(_) => turned += 1,
+                Verdict::Unknown => unknown += 1,
+                Verdict::Upright => {}
+            }
+            if self.auto_rotate && !photo.turned_by_user {
+                let turns = photo.automatic_turns();
+                photo.set_quarter_turns(ctx, turns);
+            }
+        }
+        if !self.auto_rotate {
+            return;
+        }
+        let mut msg = match turned {
+            0 => "Orientation checked: no photos needed turning.".to_string(),
+            1 => "Orientation checked: turned 1 photo so its faces are upright.".to_string(),
+            n => format!("Orientation checked: turned {n} photos so their faces are upright."),
+        };
+        if unknown > 0 {
+            msg.push_str(&format!(
+                " {unknown} photo{} without faces could not be checked; rotate {} by hand if \
+                 needed.",
+                if unknown == 1 { "" } else { "s" },
+                if unknown == 1 { "it" } else { "them" }
+            ));
+        }
+        self.set_status(msg, false);
+    }
+
+    fn set_auto_rotate(&mut self, ctx: &egui::Context, on: bool) {
+        self.auto_rotate = on;
+        for photo in &mut self.photos {
+            if !photo.turned_by_user {
+                let turns = if on { photo.automatic_turns() } else { 0 };
+                photo.set_quarter_turns(ctx, turns);
+            }
+        }
+        if on {
+            self.check_orientation(ctx);
+        }
+    }
+
     /// Look for several photos inside the photo at `index`.
     fn split_photo(&mut self, ctx: &egui::Context, index: usize) {
         let (Some(source), Some(context)) = (self.source.clone(), self.search_context) else {
@@ -257,7 +395,7 @@ impl PhotoSplitterApp {
         for photo in &mut self.photos {
             photo.flash = false;
         }
-        let new_photos: Vec<Photo> = parts.into_iter().map(|f| make_photo(ctx, f)).collect();
+        let new_photos: Vec<Photo> = parts.into_iter().map(|f| self.make_photo(ctx, f)).collect();
         self.photos.splice(index..=index, new_photos);
 
         let regions: Vec<Region> = self.photos.iter().map(|p| p.region.clone()).collect();
@@ -322,15 +460,12 @@ impl PhotoSplitterApp {
             .iter()
             .map(|p| (p.image.width(), p.image.height()))
             .collect();
-        let had_adjustments = self
-            .photos
-            .iter()
-            .any(|p| p.quarter_turns != 0 || !p.include);
+        let had_adjustments = self.photos.iter().any(|p| p.turned_by_user || !p.include);
 
         self.photos = result
             .photos
             .into_iter()
-            .map(|found| make_photo(ctx, found))
+            .map(|found| self.make_photo(ctx, found))
             .collect();
         self.background = result.background;
         self.search_context = Some(result.context);
@@ -399,6 +534,7 @@ impl PhotoSplitterApp {
             }
             JobResult::Detected(detection) => self.apply_detection(ctx, detection, true),
             JobResult::Split { index, parts } => self.apply_split(ctx, index, parts),
+            JobResult::Oriented(verdicts) => self.apply_orientation(ctx, verdicts),
             JobResult::Saved(Ok((n, dir))) => self.set_status(
                 format!(
                     "Saved {n} photo{} to {}",
@@ -413,6 +549,8 @@ impl PhotoSplitterApp {
         if self.source.is_some() && self.detected_with != Some(self.settings) {
             self.redetect(ctx);
         }
+        // Then check the orientation of any new photos.
+        self.check_orientation(ctx);
     }
 
     fn pick_scan(&mut self, ctx: &egui::Context) {
@@ -521,6 +659,19 @@ impl PhotoSplitterApp {
                     if selected > 1 { ", …" } else { "" }
                 ));
             }
+            ui.add_space(16.0);
+            let mut auto_rotate = self.auto_rotate;
+            if ui
+                .checkbox(&mut auto_rotate, "Auto-rotate sideways photos")
+                .on_hover_text(
+                    "Turn photos that are sideways or upside down the right way up, using \
+                     the faces in them. Photos without faces are left as they are. \
+                     Photos you rotate by hand are never changed.",
+                )
+                .changed()
+            {
+                self.set_auto_rotate(&ctx, auto_rotate);
+            }
         });
         ui.add_space(6.0);
     }
@@ -554,6 +705,7 @@ impl PhotoSplitterApp {
         let mut split_request = None;
         let input = self.input.clone();
         let output_dir = self.output_dir.clone();
+        let auto_rotate = self.auto_rotate;
         let mut number = 0;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -595,6 +747,9 @@ impl PhotoSplitterApp {
                             photo.image.height(),
                             -photo.region.angle_degrees()
                         ));
+                        if auto_rotate {
+                            orientation_note(ui, photo);
+                        }
                         let max = Vec2::new(ui.available_width(), THUMB_SIZE as f32);
                         let tint = if photo.include {
                             Color32::WHITE
@@ -609,25 +764,13 @@ impl PhotoSplitterApp {
                             .tint(tint),
                         );
                         ui.horizontal(|ui| {
-                            let mut turned = false;
                             if ui.button("⟲ Rotate left").clicked() {
-                                photo.quarter_turns = (photo.quarter_turns + 3) % 4;
-                                turned = true;
+                                photo.turned_by_user = true;
+                                photo.set_quarter_turns(&ctx, photo.quarter_turns + 3);
                             }
                             if ui.button("Rotate right ⟳").clicked() {
-                                photo.quarter_turns = (photo.quarter_turns + 1) % 4;
-                                turned = true;
-                            }
-                            if turned {
-                                let rotated = splitter::rotate_quarter_turns(
-                                    &photo.thumb,
-                                    photo.quarter_turns,
-                                );
-                                photo.texture = ctx.load_texture(
-                                    format!("photo-{i}"),
-                                    to_color_image(&rotated),
-                                    TextureOptions::LINEAR,
-                                );
+                                photo.turned_by_user = true;
+                                photo.set_quarter_turns(&ctx, photo.quarter_turns + 1);
                             }
                             if ui
                                 .add_enabled(!busy, egui::Button::new("✂ Split"))
@@ -935,16 +1078,40 @@ fn extract_photo(
     (region, image, thumb)
 }
 
-fn make_photo(ctx: &egui::Context, (region, image, thumb): FoundPhoto) -> Photo {
-    let texture = ctx.load_texture("photo", to_color_image(&thumb), TextureOptions::LINEAR);
-    Photo {
-        region,
-        image: Arc::new(image),
-        thumb,
-        texture,
-        quarter_turns: 0,
-        include: true,
-        flash: true,
+/// One line on a photo's card saying what auto-rotation did.
+fn orientation_note(ui: &mut egui::Ui, photo: &Photo) {
+    match photo.orientation {
+        OrientationCheck::NotChecked => {}
+        OrientationCheck::Checking => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak("Checking orientation…");
+            });
+        }
+        OrientationCheck::Done(_) if photo.turned_by_user => {
+            ui.weak("Rotated by hand.");
+        }
+        OrientationCheck::Done(Verdict::Rotate(t)) => {
+            let (how, why) = match t {
+                1 => ("90° clockwise", "sideways"),
+                2 => ("180°", "upside down"),
+                _ => ("90° counterclockwise", "sideways"),
+            };
+            ui.colored_label(
+                Color32::from_rgb(80, 200, 120),
+                format!("↻ Auto-rotated {how}"),
+            )
+            .on_hover_text(format!(
+                "The faces in this photo were {why}. Use the rotate buttons if this is wrong."
+            ));
+        }
+        OrientationCheck::Done(Verdict::Upright) => {
+            ui.weak("✔ Faces are upright");
+        }
+        OrientationCheck::Done(Verdict::Unknown) => {
+            ui.weak("No faces to check orientation by")
+                .on_hover_text("Check this photo yourself and rotate it if needed.");
+        }
     }
 }
 

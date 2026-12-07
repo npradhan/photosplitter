@@ -19,7 +19,8 @@ each photo, and **Batch** for a whole folder of scans.
 1. Click **Choose scan…** (or drag an image onto the window) and pick the full-bed scan.
 2. The detected photos are outlined and numbered on the scan preview, and listed on
    the right.
-3. Optional: rotate any photo that is sideways or upside down with **Rotate left/right**,
+3. Photos that are sideways or upside down are turned the right way up automatically
+   when they show faces (see below). Rotate any others with **Rotate left/right**,
    or untick photos you don't want. If a card shows two or more photos that were
    detected as one, click **✂ Split** on it (see below).
 4. **Output folder** defaults to a `<scan name>-split` folder next to the scan;
@@ -51,8 +52,8 @@ each photo, and **Batch** for a whole folder of scans.
 Detection settings are shared by both tabs. In the Batch tab, changing them doesn't
 redo the preview automatically; click **Refresh preview** to see their effect.
 
-Batch splitting can't know which photos are sideways, so check the results; scans
-that need rotating can be redone in Single Scan.
+The Batch tab doesn't auto-rotate photos yet, so check the results; scans with
+sideways photos can be redone in Single Scan.
 
 ### Output format
 
@@ -64,8 +65,29 @@ formats are saved as PNG). 16-bit scans stay 16-bit when saved as PNG or TIFF.
 - Leave a gap (about 1 cm / ½ inch is plenty) between photos so white background shows between them.
 - Keep the scanner lid closed so the background is uniformly white.
 - Photos don't need to be placed straight; the skew is corrected automatically.
-- Rotation by 90°/180° (a photo placed sideways or upside down) is not detected
-  automatically; use the rotate buttons before saving.
+- Photos can be placed sideways or upside down: in the Single Scan tab those with
+  faces are turned upright automatically; turn the others with the rotate buttons.
+
+### Auto-rotation (Single Scan tab)
+
+With **Auto-rotate sideways photos** on (the default), each photo is checked for faces
+in all four orientations after it is found; the face detector only recognises upright
+faces, so the orientation where faces are found clearly wins. Each photo's card says
+what happened:
+
+- **↻ Auto-rotated 90° clockwise / 180° / 90° counterclockwise:** it was turned.
+- **✔ Faces are upright:** it was already the right way up.
+- **No faces to check orientation by:** landscapes, objects, or faces too small,
+  blurry or turned away. These are left as placed, so check them yourself.
+
+A photo is only turned when the evidence is clear. Turning an upright photo the
+wrong way would be worse than leaving a sideways one for you to fix. Photos you rotate
+by hand are never changed, and unticking the option puts every other photo back the
+way it was placed. Checking takes about a second per photo and happens in the
+background after the photos appear.
+
+Face detection uses the SeetaFace frontal face model
+([BSD 2-Clause](assets/seeta_fd_frontal_v1.0.LICENSE)) through the `rustface` crate.
 
 ### Photos lying very close together
 
