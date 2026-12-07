@@ -1,0 +1,22 @@
+[package]
+description = "Split a flatbed scan of several photos into individual, straightened, cropped photos"
+name = "photosplitter"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.38.0"
+image = "0.25.10"
+num-traits = "0.2.19"
+rayon = "1.12.0"
+rfd = "0.18.0"
+
+# Image processing is very slow without optimisation; keep debug builds usable.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"

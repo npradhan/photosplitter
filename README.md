@@ -1,0 +1,77 @@
+# Photo Splitter
+
+Digitise old photo albums quickly: lay several photos on a flatbed scanner, scan
+the whole bed in one go, and Photo Splitter cuts the scan into individual photos.
+Each photo is automatically **found**, **straightened** (deskewed) and
+**cropped**, then saved into a folder of your choice.
+
+## Usage
+
+```bash
+cargo run --release
+```
+
+1. Click **Choose scan…** (or drag an image onto the window) and pick the full-bed scan.
+2. The detected photos are outlined and numbered on the scan preview, and listed on
+   the right.
+3. Optional: rotate any photo that is sideways or upside down with **Rotate left/right**,
+   or untick photos you don't want.
+4. **Output folder** defaults to a `<scan name>-split` folder next to the scan;
+   click **Choose folder…** to pick another one.
+5. Click **Save**. Photos are written as `<scan name>-split1.jpg`,
+   `<scan name>-split2.jpg`, … in reading order (top to bottom, left to right).
+
+The output format matches the input (JPEG at quality 95, PNG, TIFF or BMP; other
+formats are saved as PNG). 16-bit scans stay 16-bit when saved as PNG or TIFF.
+
+### Tips for scanning
+
+- Leave a gap (about 1 cm / ½ inch is plenty) between photos so white background shows between them.
+- Keep the scanner lid closed so the background is uniformly white.
+- Photos don't need to be placed straight; the skew is corrected automatically.
+- Rotation by 90°/180° (a photo placed sideways or upside down) is not detected
+  automatically; use the rotate buttons before saving.
+
+### Detection settings
+
+If a photo is missed or the crop isn't right, open **Detection settings**:
+
+| Setting | What it does |
+|---|---|
+| Background tolerance | How different from the white bed a pixel must be to count as photo. Lower it if light photos are missed; raise it if background specks are picked up. |
+| Minimum photo size | Ignore blobs smaller than this percentage of the scan (dust, hair). |
+| Extra edge crop | Shave this percentage off every edge to remove edge shadows or ragged borders. |
+
+## Command line
+
+```bash
+photosplitter scan.jpg                            # open the GUI with the scan loaded
+photosplitter --batch scan.jpg [output-folder]    # split without the GUI
+photosplitter --batch --tolerance 20 --edge-crop 1 scan.jpg
+```
+
+## How it works
+
+1. The scan is box-averaged down to ~1200 px for fast, noise-free detection.
+2. The background colour is estimated from the brightness histogram.
+3. Pixels that differ from the background in colour, or that sit on a sharp
+   brightness edge (so white-bordered prints and bright skies are still outlined),
+   are marked as photo. The mask is cleaned with a morphological closing and
+   enclosed holes are filled.
+4. Each connected blob's convex hull gives a minimum-area rotated rectangle
+   (rotating calipers): its position, size and skew. Blobs that are too small,
+   too thin or not rectangular (dust, lid shadows) are discarded.
+5. Each photo is resampled from the full-resolution scan with bilinear
+   interpolation into an upright image. Each edge is then refined to the sharp
+   paper edge, which drops leftover background and soft shadows, and the optional extra crop is applied.
+
+## Building
+
+Requires a recent stable Rust toolchain (edition 2024). On Linux the GUI needs the
+usual desktop libraries (X11/Wayland, `libxkbcommon`, EGL/Vulkan drivers), and the
+file dialogs use the XDG desktop portal.
+
+```bash
+cargo build --release
+cargo test --release
+```
