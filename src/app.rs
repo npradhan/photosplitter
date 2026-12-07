@@ -593,6 +593,8 @@ impl PhotoSplitterApp {
         let ctx = ui.ctx().clone();
         let busy = self.busy();
         let mut split_request = None;
+        let input = self.input.clone();
+        let output_dir = self.output_dir.clone();
         let mut number = 0;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -604,19 +606,36 @@ impl PhotoSplitterApp {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut photo.include, "");
+                            ui.checkbox(&mut photo.include, "")
+                                .on_hover_text("Untick to skip this photo when saving.");
                             if photo.include {
                                 ui.strong(format!("#{number}"));
+                                // The file name Save will use for this photo.
+                                if let Some(input) = &input {
+                                    let dir = output_dir.clone().unwrap_or_default();
+                                    let path = splitter::output_path(input, &dir, number);
+                                    let mut tip = format!("Will be saved as\n{}", path.display());
+                                    if path.exists() {
+                                        tip.push_str("\n(a file with this name already exists and will be replaced)");
+                                    }
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(file_name(&path)).strong(),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(tip);
+                                }
                             } else {
-                                ui.weak("skipped");
+                                ui.weak("Skipped (won't be saved)");
                             }
-                            ui.weak(format!(
-                                "{}×{} px, straightened {:+.1}°",
-                                photo.image.width(),
-                                photo.image.height(),
-                                -photo.region.angle_degrees()
-                            ));
                         });
+                        ui.weak(format!(
+                            "{}×{} px, straightened {:+.1}°",
+                            photo.image.width(),
+                            photo.image.height(),
+                            -photo.region.angle_degrees()
+                        ));
                         let max = Vec2::new(ui.available_width(), THUMB_SIZE as f32);
                         let tint = if photo.include {
                             Color32::WHITE
