@@ -43,6 +43,9 @@ pub struct Settings {
     /// Extra amount cut off every edge of each photo, as a percentage of the
     /// photo's width/height. Removes edge shadows and slightly rough borders.
     pub edge_trim_percent: f32,
+    /// Look inside each detected photo for several photos that were placed
+    /// so close together that they were detected as one, and split them.
+    pub auto_split: bool,
 }
 
 impl Default for Settings {
@@ -51,6 +54,7 @@ impl Default for Settings {
             tolerance: 28.0,
             min_area_percent: 0.5,
             edge_trim_percent: 0.4,
+            auto_split: true,
         }
     }
 }
@@ -163,26 +167,294 @@ pub struct Detection {
     pub regions: Vec<Region>,
     /// Estimated scanner background colour (0–255 per channel).
     pub background: [f32; 3],
+    /// What follow-up searches inside individual photos need to know about
+    /// the scan (see [`split_region`]).
+    pub context: SearchContext,
+}
+
+/// Properties of the whole scan, measured once, that searches inside a
+/// single photo's area reuse (that area alone has too little background to
+/// measure them reliably).
+#[derive(Clone, Copy, Debug)]
+pub struct SearchContext {
+    background: [f32; 3],
+    /// Typical edge strength of plain background at `noise_factor`.
+    noise: f32,
+    noise_factor: u32,
+    min_area: f64,
+    min_side: f64,
+}
+
+impl SearchContext {
+    /// Box-averaging f×f pixels reduces noise roughly in proportion to 1/f,
+    /// so estimate the background noise at another downscale factor.
+    fn noise_at(&self, factor: u32) -> f32 {
+        self.noise * self.noise_factor as f32 / factor as f32
+    }
+}
+
+/// Parameters for one pass of blob finding.
+struct Params {
+    tolerance: f32,
+    /// Target long-side length of the downscaled working image.
+    working_size: u32,
+    /// Never downscale by less than this (averaging suppresses noise).
+    min_factor: u32,
+    /// Radius of the morphological closing that bridges gaps in outlines.
+    close_radius: usize,
+    min_area: f64,
+    min_side: f64,
+    /// Use this background colour instead of estimating it.
+    background: Option<[f32; 3]>,
+    /// Lower bound for the background edge noise (from the whole scan).
+    noise_floor: Option<SearchContext>,
+}
+
+/// A blob that looks like a photo, with measures of how photo-like it is.
+struct Candidate {
+    region: Region,
+    /// Convex hull area / bounding rectangle area (1.0 = perfect rectangle).
+    rectangularity: f64,
+    /// Blob pixel area / convex hull area (1.0 = no dents or holes).
+    solidity: f64,
+}
+
+struct Found {
+    candidates: Vec<Candidate>,
+    background: [f32; 3],
+    noise: f32,
+    factor: u32,
 }
 
 /// Find all photos on the scan.
 pub fn detect(source: &Source, settings: &Settings) -> Detection {
     let (w, h) = (source.width(), source.height());
-    let factor = w.max(h).div_ceil(WORKING_SIZE).max(1);
+    let min_area = w as f64 * h as f64 * settings.min_area_percent as f64 / 100.0;
+    let min_side = 0.02 * w.min(h) as f64;
 
-    let small = match source.image() {
+    let found = find_candidates(
+        source.image(),
+        &Params {
+            tolerance: settings.tolerance,
+            working_size: WORKING_SIZE,
+            min_factor: 1,
+            close_radius: 2,
+            min_area,
+            min_side,
+            background: None,
+            noise_floor: None,
+        },
+    );
+    let context = SearchContext {
+        background: found.background,
+        noise: found.noise,
+        noise_factor: found.factor,
+        min_area,
+        min_side,
+    };
+
+    // Photos placed very close together can be merged into one blob at the
+    // coarse working resolution. Look inside every blob again at a finer
+    // resolution and split it if it clearly holds several photos.
+    let mut regions: Vec<Region> = found
+        .candidates
+        .into_par_iter()
+        .flat_map_iter(|c| {
+            settings
+                .auto_split
+                .then(|| auto_split(source, &c.region, &context, settings))
+                .flatten()
+                .unwrap_or_else(|| vec![c.region])
+        })
+        .collect();
+
+    sort_reading_order(&mut regions);
+    Detection {
+        regions,
+        background: found.background,
+        context,
+    }
+}
+
+/// Look for several photos inside one detected photo, for when photos lying
+/// close together were detected as one. Searches that area at full detail and,
+/// if needed, with progressively higher background tolerance (so that a
+/// greyish gap between the photos counts as background).
+///
+/// Returns the photos found (in reading order), or `None` if the area doesn't
+/// split into two or more plausible photos.
+pub fn split_region(
+    source: &Source,
+    region: &Region,
+    context: &SearchContext,
+    settings: &Settings,
+) -> Option<Vec<Region>> {
+    // (working size, minimum downscale factor, outline-bridging radius):
+    // first a moderately fine pass, then full detail with no bridging at all
+    // so even a hairline gap survives.
+    for (working_size, min_factor, close_radius) in [(2400, 2, 1), (4000, 1, 0)] {
+        for multiplier in [1.0, 1.5, 2.0, 3.0] {
+            let tolerance = (settings.tolerance * multiplier).min(120.0);
+            let children = search_inside(
+                source,
+                region,
+                context,
+                tolerance,
+                (working_size, min_factor, close_radius),
+            );
+            // The user asked for this split, so accept less perfect shapes
+            // than the automatic split does.
+            if let Some(mut regions) = accept_split(children, region, 0.75, 0.5, 0.5) {
+                sort_reading_order(&mut regions);
+                return Some(regions);
+            }
+        }
+    }
+    None
+}
+
+/// The automatic split only accepts very clean results, so that a single
+/// photo with a bright band across it isn't cut in two.
+fn auto_split(
+    source: &Source,
+    region: &Region,
+    context: &SearchContext,
+    settings: &Settings,
+) -> Option<Vec<Region>> {
+    let children = search_inside(source, region, context, settings.tolerance, (2400, 2, 1));
+    accept_split(children, region, 0.9, 0.9, 0.75)
+}
+
+fn accept_split(
+    children: Vec<Candidate>,
+    parent: &Region,
+    min_rectangularity: f64,
+    min_solidity: f64,
+    min_coverage: f64,
+) -> Option<Vec<Region>> {
+    if children.len() < 2
+        || children
+            .iter()
+            .any(|c| c.rectangularity < min_rectangularity || c.solidity < min_solidity)
+    {
+        return None;
+    }
+    let covered: f64 = children
+        .iter()
+        .map(|c| c.region.width * c.region.height)
+        .sum();
+    if covered < min_coverage * parent.width * parent.height {
+        return None;
+    }
+    Some(children.into_iter().map(|c| c.region).collect())
+}
+
+/// Run blob finding on just the area of `region` (everything outside it is
+/// painted as background), returning candidates in scan coordinates.
+fn search_inside(
+    source: &Source,
+    region: &Region,
+    context: &SearchContext,
+    tolerance: f32,
+    (working_size, min_factor, close_radius): (u32, u32, usize),
+) -> Vec<Candidate> {
+    let (w, h) = (source.width(), source.height());
+    let pad = 2.0 * region.slack;
+    let (x0, y0, x1, y1) = region.bounds();
+    let bx0 = (x0 - pad).floor().clamp(0.0, w as f64) as u32;
+    let by0 = (y0 - pad).floor().clamp(0.0, h as f64) as u32;
+    let bx1 = (x1 + pad).ceil().clamp(0.0, w as f64) as u32;
+    let by1 = (y1 + pad).ceil().clamp(0.0, h as f64) as u32;
+    if bx1 < bx0 + 8 || by1 < by0 + 8 {
+        return Vec::new();
+    }
+    let (bw, bh) = (bx1 - bx0, by1 - by0);
+    let mut sub = source.image().crop_imm(bx0, by0, bw, bh);
+    let origin = (bx0 as f64, by0 as f64);
+    match &mut sub {
+        DynamicImage::ImageRgb8(b) => {
+            paint_outside(b, bw, origin, region, pad, &context.background)
+        }
+        DynamicImage::ImageRgb16(b) => {
+            paint_outside(b, bw, origin, region, pad, &context.background)
+        }
+        _ => unreachable!("Source is always normalised to RGB8/RGB16"),
+    }
+
+    let found = find_candidates(
+        &sub,
+        &Params {
+            tolerance,
+            working_size,
+            min_factor,
+            close_radius,
+            min_area: context.min_area,
+            min_side: context.min_side,
+            background: Some(context.background),
+            noise_floor: Some(*context),
+        },
+    );
+    found
+        .candidates
+        .into_iter()
+        .map(|mut c| {
+            c.region.center.0 += origin.0;
+            c.region.center.1 += origin.1;
+            c
+        })
+        .collect()
+}
+
+/// Replace every pixel outside the (padded) region with the background colour.
+fn paint_outside<T: Primitive + Send + Sync>(
+    raw: &mut [T],
+    width: u32,
+    origin: (f64, f64),
+    region: &Region,
+    pad: f64,
+    background: &[f32; 3],
+) {
+    let scale = max_value::<T>() / 255.0;
+    let bg: [T; 3] =
+        background.map(|c| NumCast::from((c * scale).round()).unwrap_or(T::DEFAULT_MAX_VALUE));
+    let (u, v) = region.axes();
+    let (hw, hh) = (region.width / 2.0 + pad, region.height / 2.0 + pad);
+    raw.par_chunks_mut(width as usize * 3)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let py = origin.1 + y as f64 + 0.5 - region.center.1;
+            for (x, px) in row.chunks_exact_mut(3).enumerate() {
+                let dx = origin.0 + x as f64 + 0.5 - region.center.0;
+                let lu = dx * u.0 + py * u.1;
+                let lv = dx * v.0 + py * v.1;
+                if lu.abs() > hw || lv.abs() > hh {
+                    px.copy_from_slice(&bg);
+                }
+            }
+        });
+}
+
+/// Classify pixels as photo/background, clean up the mask, and return every
+/// blob that looks like a photo.
+fn find_candidates(image: &DynamicImage, p: &Params) -> Found {
+    let (w, h) = (image.width(), image.height());
+    let factor = w.max(h).div_ceil(p.working_size).max(p.min_factor).max(1);
+
+    let small = match image {
         DynamicImage::ImageRgb8(b) => downsample(b.as_raw(), w, h, factor),
         DynamicImage::ImageRgb16(b) => downsample(b.as_raw(), w, h, factor),
         _ => unreachable!("Source is always normalised to RGB8/RGB16"),
     };
 
-    let background = estimate_background(&small.pixels);
-    let tol = settings.tolerance;
+    let background = p
+        .background
+        .unwrap_or_else(|| estimate_background(&small.pixels));
+    let tol = p.tolerance;
 
     let mut mask: Vec<bool> = small
         .pixels
         .iter()
-        .map(|p| !is_background(p, &background, tol))
+        .map(|px| !is_background(px, &background, tol))
         .collect();
     let (sw, sh) = (small.width, small.height);
 
@@ -191,7 +463,10 @@ pub fn detect(source: &Source, settings: &Settings) -> Detection {
     // outline is still a sharp step in brightness. Add strong edges to the
     // mask so those outlines get closed and filled in below.
     let grad = gradient_magnitude(&small.pixels, sw, sh);
-    let noise = background_gradient_noise(&small.pixels, &grad, &background, tol);
+    let mut noise = background_gradient_noise(&small.pixels, &grad, &background, tol);
+    if let Some(ctx) = &p.noise_floor {
+        noise = noise.max(ctx.noise_at(factor));
+    }
     let edge_threshold = (tol * EDGE_TOLERANCE_RATIO).max(noise * 6.0).max(4.0);
     for (m, g) in mask.iter_mut().zip(&grad) {
         if *g > edge_threshold {
@@ -200,31 +475,25 @@ pub fn detect(source: &Source, settings: &Settings) -> Detection {
     }
 
     // Bridge tiny gaps in photo outlines, then make every blob solid.
-    close(&mut mask, sw, sh, 2);
+    if p.close_radius > 0 {
+        close(&mut mask, sw, sh, p.close_radius);
+    }
     fill_holes(&mut mask, sw, sh);
 
-    let total_area = w as f64 * h as f64;
-    let min_area = total_area * settings.min_area_percent as f64 / 100.0;
-    let min_side = 0.02 * w.min(h) as f64;
     let f = factor as f64;
-
-    let mut regions = Vec::new();
+    let mut candidates = Vec::new();
     for comp in connected_components(&mask, sw, sh) {
         // Collect the outer pixel corners of each row's leftmost/rightmost pixel;
         // that's sufficient to compute the convex hull of the whole blob.
-        let mut row_extents: Vec<(u32, u32, u32)> = Vec::new(); // (y, min_x, max_x)
-        {
-            let mut by_row: std::collections::BTreeMap<u32, (u32, u32)> = Default::default();
-            for &idx in &comp {
-                let (x, y) = (idx % sw as u32, idx / sw as u32);
-                let e = by_row.entry(y).or_insert((x, x));
-                e.0 = e.0.min(x);
-                e.1 = e.1.max(x);
-            }
-            row_extents.extend(by_row.into_iter().map(|(y, (a, b))| (y, a, b)));
+        let mut by_row: std::collections::BTreeMap<u32, (u32, u32)> = Default::default();
+        for &idx in &comp {
+            let (x, y) = (idx % sw as u32, idx / sw as u32);
+            let e = by_row.entry(y).or_insert((x, x));
+            e.0 = e.0.min(x);
+            e.1 = e.1.max(x);
         }
-        let mut points = Vec::with_capacity(row_extents.len() * 4);
-        for &(y, x0, x1) in &row_extents {
+        let mut points = Vec::with_capacity(by_row.len() * 4);
+        for (&y, &(x0, x1)) in &by_row {
             let (y0, y1) = (y as f64, y as f64 + 1.0);
             let (x0, x1) = (x0 as f64, x1 as f64 + 1.0);
             points.extend_from_slice(&[(x0, y0), (x0, y1), (x1, y0), (x1, y1)]);
@@ -237,7 +506,8 @@ pub fn detect(source: &Source, settings: &Settings) -> Detection {
         let Some(rect) = min_area_rect(&hull) else {
             continue;
         };
-        let rect_area_small = rect.width * rect.height;
+        let rectangularity = hull_area / (rect.width * rect.height);
+        let solidity = comp.len() as f64 / hull_area;
 
         // Scale to full resolution.
         let region = Region {
@@ -247,31 +517,31 @@ pub fn detect(source: &Source, settings: &Settings) -> Detection {
             angle: rect.angle,
             slack: f,
         };
-
         let (short, long) = if region.width < region.height {
             (region.width, region.height)
         } else {
             (region.height, region.width)
         };
-        let rect_area = region.width * region.height;
-        let rectangularity = hull_area / rect_area_small;
-        let solidity = comp.len() as f64 / hull_area;
-
-        if rect_area < min_area
-            || short < min_side
+        if region.width * region.height < p.min_area
+            || short < p.min_side
             || long / short > 10.0
             || rectangularity < 0.7
             || solidity < 0.2
         {
             continue;
         }
-        regions.push(region);
+        candidates.push(Candidate {
+            region,
+            rectangularity,
+            solidity,
+        });
     }
 
-    sort_reading_order(&mut regions);
-    Detection {
-        regions,
+    Found {
+        candidates,
         background,
+        noise,
+        factor,
     }
 }
 
@@ -726,26 +996,37 @@ fn min_area_rect(hull: &[Pt]) -> Option<Rect> {
     Some(rect)
 }
 
-/// Sort regions top-to-bottom in rows, left-to-right within a row.
-fn sort_reading_order(regions: &mut Vec<Region>) {
-    regions.sort_by(|a, b| a.bounds().1.partial_cmp(&b.bounds().1).unwrap());
-    let mut rows: Vec<(f64, f64, Vec<Region>)> = Vec::new(); // (top, bottom, members)
-    for r in regions.drain(..) {
-        let (_, top, _, bottom) = r.bounds();
-        let cy = r.center.1;
+/// Reading order of the regions (top-to-bottom in rows, left-to-right within a
+/// row), as indices into `regions`.
+pub fn reading_order(regions: &[Region]) -> Vec<usize> {
+    let mut by_top: Vec<usize> = (0..regions.len()).collect();
+    by_top.sort_by(|&a, &b| regions[a].bounds().1.total_cmp(&regions[b].bounds().1));
+    let mut rows: Vec<(f64, f64, Vec<usize>)> = Vec::new(); // (top, bottom, members)
+    for i in by_top {
+        let (_, top, _, bottom) = regions[i].bounds();
+        let cy = regions[i].center.1;
         match rows.last_mut() {
             Some(row) if cy >= row.0 && cy <= row.1 => {
                 row.0 = row.0.min(top);
                 row.1 = row.1.max(bottom);
-                row.2.push(r);
+                row.2.push(i);
             }
-            _ => rows.push((top, bottom, vec![r])),
+            _ => rows.push((top, bottom, vec![i])),
         }
     }
-    for (_, _, mut members) in rows {
-        members.sort_by(|a, b| a.center.0.partial_cmp(&b.center.0).unwrap());
-        regions.extend(members);
-    }
+    rows.into_iter()
+        .flat_map(|(_, _, mut members)| {
+            members.sort_by(|&a, &b| regions[a].center.0.total_cmp(&regions[b].center.0));
+            members
+        })
+        .collect()
+}
+
+/// Sort regions into reading order (see [`reading_order`]).
+fn sort_reading_order(regions: &mut Vec<Region>) {
+    let order = reading_order(regions);
+    let mut taken: Vec<Option<Region>> = regions.drain(..).map(Some).collect();
+    regions.extend(order.into_iter().filter_map(|i| taken[i].take()));
 }
 
 // ---------------------------------------------------------------------------
@@ -970,6 +1251,68 @@ mod tests {
         let out = extract(&source, &det.regions[0], &det.background, &settings);
         assert!(matches!(out, DynamicImage::ImageRgb16(_)));
         assert!((out.width() as f64 - 400.0).abs() < 12.0);
+    }
+
+    /// Two photos stacked with only a `gap`-pixel strip of background between them.
+    fn stacked_pair(gap: f64) -> Source {
+        let mut img = RgbImage::from_pixel(2400, 3200, Rgb([250, 250, 250]));
+        let (w, h) = (2000.0, 1400.0);
+        let top = 200.0;
+        draw_photo(&mut img, 1200.0, top + h / 2.0, w, h, 0.0);
+        draw_photo(&mut img, 1200.0, top + h + gap + h / 2.0, w, h, 0.0);
+        Source::from_dynamic(DynamicImage::ImageRgb8(img))
+    }
+
+    #[test]
+    fn automatically_splits_photos_with_a_narrow_gap() {
+        let source = stacked_pair(10.0);
+        let mut settings = Settings {
+            auto_split: false,
+            ..Settings::default()
+        };
+        // At the coarse working resolution the gap disappears...
+        assert_eq!(detect(&source, &settings).regions.len(), 1);
+        // ...but the automatic second look finds both photos.
+        settings.auto_split = true;
+        let det = detect(&source, &settings);
+        assert_eq!(det.regions.len(), 2);
+        for r in &det.regions {
+            let out = extract(&source, r, &det.background, &settings);
+            assert!(
+                (out.width() as f64 - 2000.0).abs() < 40.0,
+                "{}",
+                out.width()
+            );
+            assert!(
+                (out.height() as f64 - 1400.0).abs() < 30.0,
+                "{}",
+                out.height()
+            );
+        }
+        assert!(det.regions[0].center.1 < det.regions[1].center.1);
+    }
+
+    #[test]
+    fn manual_split_handles_hairline_gaps() {
+        let source = stacked_pair(4.0);
+        let settings = Settings::default();
+        let det = detect(&source, &settings);
+        assert_eq!(det.regions.len(), 1);
+        let parts =
+            split_region(&source, &det.regions[0], &det.context, &settings).expect("should split");
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].center.1 < parts[1].center.1);
+    }
+
+    #[test]
+    fn manual_split_leaves_single_photos_alone() {
+        let mut img = RgbImage::from_pixel(1600, 1200, Rgb([250, 250, 250]));
+        draw_photo(&mut img, 800.0, 600.0, 1000.0, 700.0, 3.0);
+        let source = Source::from_dynamic(DynamicImage::ImageRgb8(img));
+        let settings = Settings::default();
+        let det = detect(&source, &settings);
+        assert_eq!(det.regions.len(), 1);
+        assert!(split_region(&source, &det.regions[0], &det.context, &settings).is_none());
     }
 
     #[test]

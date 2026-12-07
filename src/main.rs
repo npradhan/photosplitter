@@ -55,6 +55,7 @@ fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--tolerance" => settings.tolerance = value(arg)?,
             "--min-size" => settings.min_area_percent = value(arg)?,
             "--edge-crop" => settings.edge_trim_percent = value(arg)?,
+            "--no-auto-split" => settings.auto_split = false,
             a if a.starts_with("--") => return Err(format!("Unknown option {a}").into()),
             _ => positional.push(arg.clone()),
         }
@@ -102,7 +103,8 @@ fn print_usage() {
          Options:\n  \
            --tolerance N   background colour tolerance, 0-255 (default {})\n  \
            --min-size N    minimum photo size, % of the scan area (default {})\n  \
-           --edge-crop N   extra crop on each edge, % of photo size (default {})",
+           --edge-crop N   extra crop on each edge, % of photo size (default {})\n  \
+           --no-auto-split don't look for photos lying very close together",
         d.tolerance, d.min_area_percent, d.edge_trim_percent
     );
 }

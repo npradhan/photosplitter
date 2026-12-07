@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 use image::DynamicImage;
 
-use crate::splitter::{self, Region, Settings, Source};
+use crate::splitter::{self, Region, SearchContext, Settings, Source};
 
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "tif", "tiff", "bmp", "webp"];
 const THUMB_SIZE: u32 = 320;
@@ -41,6 +41,8 @@ struct Photo {
     /// Extra clockwise rotation in quarter turns, chosen by the user.
     quarter_turns: u8,
     include: bool,
+    /// Highlight this photo in the next outline flash (newly found photos).
+    flash: bool,
 }
 
 /// Messages sent back from background work.
@@ -52,13 +54,23 @@ enum JobResult {
         detection: DetectionResult,
     },
     Detected(DetectionResult),
+    /// Result of trying to split the photo at `index` into several photos.
+    Split {
+        index: usize,
+        parts: Option<Vec<FoundPhoto>>,
+    },
     Saved(Result<(usize, PathBuf), String>),
     Failed(String),
 }
 
+/// A detected photo: its region, the full-resolution crop and a thumbnail.
+type FoundPhoto = (Region, DynamicImage, DynamicImage);
+
 struct DetectionResult {
-    photos: Vec<(Region, DynamicImage, DynamicImage)>, // region, full image, thumbnail
+    photos: Vec<FoundPhoto>,
     settings: Settings,
+    background: [f32; 3],
+    context: SearchContext,
 }
 
 pub struct PhotoSplitterApp {
@@ -72,6 +84,10 @@ pub struct PhotoSplitterApp {
     source: Option<Arc<Source>>,
     scan_texture: Option<TextureHandle>,
     photos: Vec<Photo>,
+    /// Scanner background colour and scan properties from the last detection,
+    /// needed to split individual photos later.
+    background: [f32; 3],
+    search_context: Option<SearchContext>,
 
     job: Option<Receiver<JobResult>>,
     busy_message: String,
@@ -93,6 +109,8 @@ impl PhotoSplitterApp {
             source: None,
             scan_texture: None,
             photos: Vec::new(),
+            background: [255.0; 3],
+            search_context: None,
             job: None,
             busy_message: String::new(),
             status: "Choose a scanned image to get started (or drop one onto this window).".into(),
@@ -175,6 +193,83 @@ impl PhotoSplitterApp {
         });
     }
 
+    /// Look for several photos inside the photo at `index`.
+    fn split_photo(&mut self, ctx: &egui::Context, index: usize) {
+        let (Some(source), Some(context)) = (self.source.clone(), self.search_context) else {
+            return;
+        };
+        if self.busy() || index >= self.photos.len() {
+            return;
+        }
+        let region = self.photos[index].region.clone();
+        let background = self.background;
+        let settings = self.settings;
+        let label = self.photo_label(index);
+        self.start_job(
+            ctx,
+            &format!("Looking for separate photos inside {label}…"),
+            move || {
+                use rayon::prelude::*;
+                let parts =
+                    splitter::split_region(&source, &region, &context, &settings).map(|regions| {
+                        regions
+                            .into_par_iter()
+                            .map(|r| extract_photo(&source, r, &background, &settings))
+                            .collect()
+                    });
+                JobResult::Split { index, parts }
+            },
+        );
+    }
+
+    /// Replace the photo at `index` with the photos it was split into, and
+    /// renumber everything in reading order.
+    fn apply_split(&mut self, ctx: &egui::Context, index: usize, parts: Option<Vec<FoundPhoto>>) {
+        let label = self.photo_label(index);
+        let Some(parts) = parts else {
+            self.set_status(
+                format!(
+                    "Couldn't find separate photos inside {label}; it looks like a single photo."
+                ),
+                true,
+            );
+            return;
+        };
+        if index >= self.photos.len() {
+            return;
+        }
+        let n = parts.len();
+        for photo in &mut self.photos {
+            photo.flash = false;
+        }
+        let new_photos: Vec<Photo> = parts.into_iter().map(|f| make_photo(ctx, f)).collect();
+        self.photos.splice(index..=index, new_photos);
+
+        let regions: Vec<Region> = self.photos.iter().map(|p| p.region.clone()).collect();
+        let mut slots: Vec<Option<Photo>> = self.photos.drain(..).map(Some).collect();
+        self.photos = splitter::reading_order(&regions)
+            .into_iter()
+            .filter_map(|i| slots[i].take())
+            .collect();
+
+        self.flash_start = Some(ctx.input(|i| i.time));
+        self.set_status(
+            format!("Split {label} into {n} photos. The photos have been renumbered."),
+            false,
+        );
+    }
+
+    /// "photo #3" (its output number), or "skipped photo" if it is excluded.
+    fn photo_label(&self, index: usize) -> String {
+        match self.photos.get(index) {
+            Some(p) if p.include => {
+                let n = self.photos[..=index].iter().filter(|p| p.include).count();
+                format!("photo #{n}")
+            }
+            _ => "the skipped photo".into(),
+        }
+    }
+
     fn save(&mut self, ctx: &egui::Context) {
         let (Some(input), Some(out_dir)) = (self.input.clone(), self.output_dir.clone()) else {
             return;
@@ -220,23 +315,10 @@ impl PhotoSplitterApp {
         self.photos = result
             .photos
             .into_iter()
-            .enumerate()
-            .map(|(i, (region, image, thumb))| {
-                let texture = ctx.load_texture(
-                    format!("photo-{i}"),
-                    to_color_image(&thumb),
-                    TextureOptions::LINEAR,
-                );
-                Photo {
-                    region,
-                    image: Arc::new(image),
-                    thumb,
-                    texture,
-                    quarter_turns: 0,
-                    include: true,
-                }
-            })
+            .map(|found| make_photo(ctx, found))
             .collect();
+        self.background = result.background;
+        self.search_context = Some(result.context);
         self.detected_with = Some(result.settings);
         self.flash_start = Some(ctx.input(|i| i.time));
         let n = self.photos.len();
@@ -301,6 +383,7 @@ impl PhotoSplitterApp {
                 self.apply_detection(ctx, detection, false);
             }
             JobResult::Detected(detection) => self.apply_detection(ctx, detection, true),
+            JobResult::Split { index, parts } => self.apply_split(ctx, index, parts),
             JobResult::Saved(Ok((n, dir))) => self.set_status(
                 format!(
                     "Saved {n} photo{} to {}",
@@ -431,6 +514,17 @@ impl PhotoSplitterApp {
                         );
                     commit |= slider_committed(&r);
                     ui.add_space(12.0);
+                    commit |= ui
+                        .checkbox(
+                            &mut self.settings.auto_split,
+                            "Split photos lying close together",
+                        )
+                        .on_hover_text(
+                            "Take a closer look at every photo found and split it if it is \
+                             really several photos with only a thin gap between them.",
+                        )
+                        .changed();
+                    ui.add_space(12.0);
                     if ui.button("Reset").clicked() {
                         self.settings = Settings::default();
                         commit = true;
@@ -491,9 +585,14 @@ impl PhotoSplitterApp {
             ui.weak("Detected photos will appear here.");
             return;
         }
-        ui.weak("Use the rotate buttons for photos that are sideways or upside down.");
+        ui.weak(
+            "Rotate photos that are sideways or upside down. If one card holds several \
+             photos, use Split.",
+        );
         ui.add_space(4.0);
         let ctx = ui.ctx().clone();
+        let busy = self.busy();
+        let mut split_request = None;
         let mut number = 0;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -552,11 +651,25 @@ impl PhotoSplitterApp {
                                     TextureOptions::LINEAR,
                                 );
                             }
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("✂ Split"))
+                                .on_hover_text(
+                                    "This is really several photos? Look for separate photos \
+                                     inside it, searching in more detail and with a higher \
+                                     background tolerance.",
+                                )
+                                .clicked()
+                            {
+                                split_request = Some(i);
+                            }
                         });
                     });
                     ui.add_space(4.0);
                 }
             });
+        if let Some(index) = split_request {
+            self.split_photo(&ctx, index);
+        }
     }
 
     fn scan_view(&mut self, ui: &mut egui::Ui) {
@@ -613,7 +726,7 @@ impl PhotoSplitterApp {
                 Color32::from_gray(140)
             };
             let pts: Vec<Pos2> = photo.region.corners().into_iter().map(to_screen).collect();
-            if flash > 0.0 {
+            if flash > 0.0 && photo.flash {
                 let fill = Color32::from_rgba_unmultiplied(255, 220, 60, (flash * 140.0) as u8);
                 painter.add(Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
             }
@@ -680,13 +793,38 @@ fn run_detection(source: &Source, settings: Settings) -> DetectionResult {
     let photos = detection
         .regions
         .into_par_iter()
-        .map(|region| {
-            let image = splitter::extract(source, &region, &detection.background, &settings);
-            let thumb = image.thumbnail(THUMB_SIZE, THUMB_SIZE);
-            (region, image, thumb)
-        })
+        .map(|region| extract_photo(source, region, &detection.background, &settings))
         .collect();
-    DetectionResult { photos, settings }
+    DetectionResult {
+        photos,
+        settings,
+        background: detection.background,
+        context: detection.context,
+    }
+}
+
+fn extract_photo(
+    source: &Source,
+    region: Region,
+    background: &[f32; 3],
+    settings: &Settings,
+) -> FoundPhoto {
+    let image = splitter::extract(source, &region, background, settings);
+    let thumb = image.thumbnail(THUMB_SIZE, THUMB_SIZE);
+    (region, image, thumb)
+}
+
+fn make_photo(ctx: &egui::Context, (region, image, thumb): FoundPhoto) -> Photo {
+    let texture = ctx.load_texture("photo", to_color_image(&thumb), TextureOptions::LINEAR);
+    Photo {
+        region,
+        image: Arc::new(image),
+        thumb,
+        texture,
+        quarter_turns: 0,
+        include: true,
+        flash: true,
+    }
 }
 
 fn to_color_image(img: &DynamicImage) -> ColorImage {

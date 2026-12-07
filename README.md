@@ -15,7 +15,8 @@ cargo run --release
 2. The detected photos are outlined and numbered on the scan preview, and listed on
    the right.
 3. Optional: rotate any photo that is sideways or upside down with **Rotate left/right**,
-   or untick photos you don't want.
+   or untick photos you don't want. If a card shows two or more photos that were
+   detected as one, click **✂ Split** on it (see below).
 4. **Output folder** defaults to a `<scan name>-split` folder next to the scan;
    click **Choose folder…** to pick another one.
 5. Click **Save**. Photos are written as `<scan name>-split1.jpg`,
@@ -32,6 +33,20 @@ formats are saved as PNG). 16-bit scans stay 16-bit when saved as PNG or TIFF.
 - Rotation by 90°/180° (a photo placed sideways or upside down) is not detected
   automatically; use the rotate buttons before saving.
 
+### Photos lying very close together
+
+Photos with only a hairline of background between them can be detected as one.
+Photo Splitter handles this in two ways:
+
+- **Automatically:** every detected photo is examined again at a much higher
+  resolution, and split when it clearly consists of separate rectangular photos.
+  At 600 dpi this separates photos with gaps down to about 20 px (≈1 mm). It can be
+  turned off with the **Split photos lying close together** setting.
+- **Manually:** **✂ Split** on a photo's card searches that photo alone at full
+  detail and, if needed, with progressively higher background tolerance, so even
+  very thin or greyish gaps are found. The new photos are numbered in reading
+  order with the rest. If nothing is found, the photo is left unchanged.
+
 ### Detection settings
 
 If a photo is missed or the crop isn't right, open **Detection settings**. Photos are
@@ -44,6 +59,7 @@ Re-detecting resets any rotations and skipped photos.
 | Background tolerance | How different from the white bed a pixel must be to count as photo. Lower it if light photos are missed; raise it if background specks are picked up. |
 | Minimum photo size | Ignore blobs smaller than this percentage of the scan (dust, hair). |
 | Extra edge crop | Shave this percentage off every edge to remove edge shadows or ragged borders. |
+| Split photos lying close together | Look inside each detected photo for several photos separated by only a thin gap (on by default). |
 
 ## Command line
 
@@ -64,7 +80,10 @@ photosplitter --batch --tolerance 20 --edge-crop 1 scan.jpg
 4. Each connected blob's convex hull gives a minimum-area rotated rectangle
    (rotating calipers): its position, size and skew. Blobs that are too small,
    too thin or not rectangular (dust, lid shadows) are discarded.
-5. Each photo is resampled from the full-resolution scan with bilinear
+5. Each photo's area is searched again at a finer resolution with less gap
+   bridging; if it breaks into several clean rectangles that cover it, those
+   replace it.
+6. Each photo is resampled from the full-resolution scan with bilinear
    interpolation into an upright image. Each edge is then refined to the sharp
    paper edge, which drops leftover background and soft shadows, and the optional extra crop is applied.
 
